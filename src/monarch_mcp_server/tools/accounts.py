@@ -21,9 +21,9 @@ from monarch_mcp_server.helpers import (
 logger = logging.getLogger(__name__)
 
 
-# Same operation the library's update_account sends, but selecting the
-# rate/payment fields, which the library cannot write. Rates are percentages
-# (4.5 means 4.5%), as Monarch's own account form enters them.
+# Same operation the library's update_account sends, but carrying the fields
+# the library cannot write (rates, payments, notes, paydown budgeting). Rates
+# are percentages (4.5 means 4.5%), as Monarch's own account form enters them.
 UPDATE_ACCOUNT_MUTATION = gql("""
 mutation Common_UpdateAccount($input: UpdateAccountMutationInput!) {
   updateAccount(input: $input) {
@@ -34,6 +34,8 @@ mutation Common_UpdateAccount($input: UpdateAccountMutationInput!) {
       includeInNetWorth
       hideFromList
       hideTransactionsFromReports
+      hideInBudget
+      notes
       apr
       interestRate
       interestRateType
@@ -71,7 +73,11 @@ _BASIC_FIELDS = {
     "hide_transactions_from_reports": (
         "hide_transactions_from_reports", "hideTransactionsFromReports"),
 }
-_RATE_FIELDS = {
+# Fields the library's update_account cannot send; any of these routes the
+# whole update through UPDATE_ACCOUNT_MUTATION.
+_DIRECT_FIELDS = {
+    "notes": "notes",
+    "skip_paydown_budgeting": "hideInBudget",
     "apr": "apr",
     "interest_rate": "interestRate",
     "interest_rate_type": "interestRateType",
@@ -80,6 +86,43 @@ _RATE_FIELDS = {
     "credit_limit": "limit",
     "exclude_from_debt_paydown": "excludeFromDebtPaydown",
 }
+
+
+# The library's GetAccounts query does not select these.
+GET_ACCOUNT_EXTRAS_QUERY = gql("""
+query MCP_GetAccountExtras {
+  accounts {
+    id
+    notes
+    hideInBudget
+    __typename
+  }
+}
+""")
+
+
+async def _account_extras(client) -> Dict[str, Dict[str, object]]:
+    """notes and skip_paydown_budgeting per account id, or {} if the read fails.
+
+    Best effort: a failure here must not break the account listing it
+    supplements.
+    """
+    try:
+        result = await client.gql_call(
+            operation="MCP_GetAccountExtras",
+            graphql_query=GET_ACCOUNT_EXTRAS_QUERY,
+            variables={},
+        )
+        return {
+            str(a.get("id")): {
+                "notes": a.get("notes"),
+                "skip_paydown_budgeting": a.get("hideInBudget"),
+            }
+            for a in (result or {}).get("accounts") or []
+        }
+    except Exception:
+        logger.warning("Could not read account notes/skip_paydown_budgeting", exc_info=True)
+        return {}
 
 
 def _validate_rate_fields(values: Dict[str, object]) -> None:
@@ -166,6 +209,7 @@ async def get_accounts() -> str:
     try:
         client = await get_monarch_client()
         accounts = await client.get_accounts()
+        extras = await _account_extras(client)
 
         account_list = []
         for account in accounts.get("accounts", []):
@@ -189,6 +233,7 @@ async def get_accounts() -> str:
                 "interest_rate": account.get("interestRate"),
                 "minimum_payment": account.get("minimumPayment"),
                 "credit_limit": account.get("limit"),
+                **extras.get(str(account.get("id")), {}),
             }
             account_list.append(account_info)
 
@@ -208,6 +253,8 @@ async def update_account(
     include_in_net_worth: Optional[bool] = None,
     hide_from_summary_list: Optional[bool] = None,
     hide_transactions_from_reports: Optional[bool] = None,
+    skip_paydown_budgeting: Optional[bool] = None,
+    notes: Optional[str] = None,
     apr: Optional[float] = None,
     interest_rate: Optional[float] = None,
     interest_rate_type: Optional[str] = None,
@@ -217,7 +264,7 @@ async def update_account(
     exclude_from_debt_paydown: Optional[bool] = None,
     dry_run: bool = False,
 ) -> str:
-    """Update an account's name, balance, type, visibility, rate or payments.
+    """Update an account's name, notes, balance, type, visibility, rate or payments.
 
     Fills a gap that otherwise forces a trip to the Monarch UI: renaming a
     generically named account, excluding a custodial account from net worth,
@@ -249,6 +296,13 @@ async def update_account(
             counting.
         hide_transactions_from_reports: Exclude the account's transactions from
             budgets and reports, without touching net worth.
+        skip_paydown_budgeting: Monarch's "Skip paydown budgeting" toggle on
+            debt accounts: removes the account from Budget > Contributions.
+            Its transactions still count toward budget categories. Suited to
+            cards paid in full each month. Not a way to hide an account; see
+            hide_from_summary_list and include_in_net_worth for that.
+        notes: The account's notes/description. Replaces the existing text;
+            pass "" to clear it.
         apr: Credit card APR, as a percentage.
         interest_rate: Interest rate as a percentage. On loans and other
             liabilities this is the loan rate; on checking and savings
@@ -276,7 +330,9 @@ async def update_account(
         "hide_from_summary_list": hide_from_summary_list,
         "hide_transactions_from_reports": hide_transactions_from_reports,
     }
-    rates = {
+    direct = {
+        "notes": notes,
+        "skip_paydown_budgeting": skip_paydown_budgeting,
         "apr": apr,
         "interest_rate": interest_rate,
         "interest_rate_type": interest_rate_type,
@@ -288,23 +344,24 @@ async def update_account(
     changes = {
         _BASIC_FIELDS[k][0]: v for k, v in basic.items() if v is not None
     }
-    rate_changes = {k: v for k, v in rates.items() if v is not None}
-    if not changes and not rate_changes:
+    direct_changes = {k: v for k, v in direct.items() if v is not None}
+    if not changes and not direct_changes:
         return json_error(
             "update_account",
             ValueError(
                 "No fields to update. Pass at least one of: "
-                + ", ".join([*_BASIC_FIELDS, *_RATE_FIELDS])
+                + ", ".join([*_BASIC_FIELDS, *_DIRECT_FIELDS])
                 + "."
             ),
         )
 
     try:
-        _validate_rate_fields(rate_changes)
+        _validate_rate_fields(direct_changes)
         client = await get_monarch_client()
 
         if dry_run:
             accounts = await client.get_accounts()
+            extras = await _account_extras(client)
             current = next(
                 (
                     a
@@ -329,24 +386,25 @@ async def update_account(
                         "hide_transactions_from_reports": current.get(
                             "hideTransactionsFromReports"
                         ),
+                        **extras.get(str(account_id), {}),
                         "apr": current.get("apr"),
                         "interest_rate": current.get("interestRate"),
                         "minimum_payment": current.get("minimumPayment"),
                         "credit_limit": current.get("limit"),
                     },
-                    "proposed": {**changes, **rate_changes},
+                    "proposed": {**changes, **direct_changes},
                 }
             )
 
-        if rate_changes:
+        if direct_changes:
             # The library's update_account cannot send these fields, so the
             # whole update goes in one request with the same mutation.
             account_input: Dict[str, object] = {"id": account_id}
             for arg, value in basic.items():
                 if value is not None:
                     account_input[_BASIC_FIELDS[arg][1]] = value
-            for arg, value in rate_changes.items():
-                account_input[_RATE_FIELDS[arg]] = value
+            for arg, value in direct_changes.items():
+                account_input[_DIRECT_FIELDS[arg]] = value
             result = await client.gql_call(
                 operation="Common_UpdateAccount",
                 graphql_query=UPDATE_ACCOUNT_MUTATION,
@@ -369,8 +427,10 @@ async def update_account(
                 "hideTransactionsFromReports"
             ),
         }
-        if rate_changes:
+        if direct_changes:
             summary.update({
+                "notes": account.get("notes"),
+                "skip_paydown_budgeting": account.get("hideInBudget"),
                 "apr": account.get("apr"),
                 "interest_rate": account.get("interestRate"),
                 "interest_rate_type": account.get("interestRateType"),
@@ -383,7 +443,7 @@ async def update_account(
             {
                 "updated": True,
                 "account_id": account_id,
-                "applied": {**changes, **rate_changes},
+                "applied": {**changes, **direct_changes},
                 "account": summary,
             }
         )

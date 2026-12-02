@@ -399,7 +399,18 @@ def _rate_mutation_result(**account):
 
 
 def _sent_input(mock_client):
-    return mock_client.gql_call.await_args.kwargs["variables"]["input"]
+    return _update_calls(mock_client)[-1].kwargs["variables"]["input"]
+
+
+def _update_calls(mock_client):
+    return [c for c in mock_client.gql_call.await_args_list
+            if c.kwargs.get("operation") == "Common_UpdateAccount"]
+
+
+def _assert_no_update_sent(mock_client):
+    assert _update_calls(mock_client) == []
+    mock_monarch_update = mock_client.update_account
+    mock_monarch_update.assert_not_awaited()
 
 
 class TestUpdateAccountRates:
@@ -495,7 +506,7 @@ class TestUpdateAccountRates:
         assert result["dry_run"] is True
         assert "apr" in result["current"]
         assert result["proposed"] == {"apr": 29.99}
-        mock_monarch_client.gql_call.assert_not_awaited()
+        _assert_no_update_sent(mock_monarch_client)
 
     async def test_monarch_rejection_is_surfaced(self, mock_monarch_client):
         mock_monarch_client.gql_call.return_value = {"updateAccount": {
@@ -528,3 +539,86 @@ class TestGetAccountsRates:
         assert account["interest_rate"] is None
         assert account["minimum_payment"] == 35.0
         assert account["credit_limit"] == 8400.0
+
+
+class TestUpdateAccountNotesAndBudget:
+    """notes and hideInBudget, like the rate fields, are not writable through
+    the library and go through Common_UpdateAccount directly."""
+
+    async def test_sets_notes_and_skip_paydown_budgeting(self, mock_monarch_client):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result(
+            notes="Zinala operating card", hideInBudget=True)
+
+        result = json.loads(await update_account(
+            account_id="acc-1", notes="Zinala operating card", skip_paydown_budgeting=True))
+
+        assert result["updated"] is True
+        assert result["account"]["notes"] == "Zinala operating card"
+        assert result["account"]["skip_paydown_budgeting"] is True
+        assert _sent_input(mock_monarch_client) == {
+            "id": "acc-1", "notes": "Zinala operating card", "hideInBudget": True,
+        }
+        mock_monarch_client.update_account.assert_not_awaited()
+
+    async def test_empty_notes_clears_rather_than_being_skipped(
+        self, mock_monarch_client
+    ):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result(notes="")
+
+        await update_account(account_id="acc-1", notes="")
+
+        assert _sent_input(mock_monarch_client) == {"id": "acc-1", "notes": ""}
+
+    async def test_false_skip_paydown_budgeting_is_sent(self, mock_monarch_client):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result()
+
+        await update_account(account_id="acc-1", skip_paydown_budgeting=False)
+
+        assert _sent_input(mock_monarch_client)["hideInBudget"] is False
+
+    async def test_other_hide_flags_ride_along_in_one_request(
+        self, mock_monarch_client
+    ):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result()
+
+        await update_account(
+            account_id="acc-1", hide_from_summary_list=True,
+            include_in_net_worth=False, hide_transactions_from_reports=True,
+            skip_paydown_budgeting=True,
+        )
+
+        assert _sent_input(mock_monarch_client) == {
+            "id": "acc-1", "hideFromList": True, "includeInNetWorth": False,
+            "hideTransactionsFromReports": True, "hideInBudget": True,
+        }
+        assert len(_update_calls(mock_monarch_client)) == 1
+
+
+class TestGetAccountsNotesAndBudget:
+    async def test_merges_notes_and_skip_paydown_budgeting(self, mock_monarch_client):
+        mock_monarch_client.get_accounts.return_value = {"accounts": [
+            {"id": "acc-1", "displayName": "Checking"},
+            {"id": "acc-2", "displayName": "Old card"},
+        ]}
+        mock_monarch_client.gql_call.return_value = {"accounts": [
+            {"id": "acc-1", "notes": "Main operating account", "hideInBudget": False},
+            {"id": "acc-2", "notes": None, "hideInBudget": True},
+        ]}
+
+        rows = {r["id"]: r for r in json.loads(await get_accounts())}
+
+        assert rows["acc-1"]["notes"] == "Main operating account"
+        assert rows["acc-1"]["skip_paydown_budgeting"] is False
+        assert rows["acc-2"]["notes"] is None
+        assert rows["acc-2"]["skip_paydown_budgeting"] is True
+
+    async def test_listing_survives_a_failed_extras_read(self, mock_monarch_client):
+        mock_monarch_client.get_accounts.return_value = {"accounts": [
+            {"id": "acc-1", "displayName": "Checking"},
+        ]}
+        mock_monarch_client.gql_call.side_effect = RuntimeError("field not available")
+
+        rows = json.loads(await get_accounts())
+
+        assert rows[0]["name"] == "Checking"
+        assert "notes" not in rows[0]

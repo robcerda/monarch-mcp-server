@@ -6,6 +6,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Dict, List, Optional
 
+from gql import gql
 from pydantic import RootModel, ValidationError
 
 from monarch_mcp_server.app import mcp
@@ -18,6 +19,87 @@ from monarch_mcp_server.helpers import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# Same operation the library's update_account sends, but selecting the
+# rate/payment fields, which the library cannot write. Rates are percentages
+# (4.5 means 4.5%), as Monarch's own account form enters them.
+UPDATE_ACCOUNT_MUTATION = gql("""
+mutation Common_UpdateAccount($input: UpdateAccountMutationInput!) {
+  updateAccount(input: $input) {
+    account {
+      id
+      displayName
+      currentBalance
+      includeInNetWorth
+      hideFromList
+      hideTransactionsFromReports
+      apr
+      interestRate
+      interestRateType
+      minimumPayment
+      plannedPayment
+      limit
+      excludeFromDebtPaydown
+      __typename
+    }
+    errors {
+      fieldErrors {
+        field
+        messages
+        __typename
+      }
+      message
+      code
+      __typename
+    }
+    __typename
+  }
+}
+""")
+
+INTEREST_RATE_TYPES = ("fixed", "variable", "not_sure")
+
+# update_account argument -> (library keyword, API input field)
+_BASIC_FIELDS = {
+    "name": ("account_name", "name"),
+    "balance": ("account_balance", "displayBalance"),
+    "account_type": ("account_type", "type"),
+    "account_sub_type": ("account_sub_type", "subtype"),
+    "include_in_net_worth": ("include_in_net_worth", "includeInNetWorth"),
+    "hide_from_summary_list": ("hide_from_summary_list", "hideFromList"),
+    "hide_transactions_from_reports": (
+        "hide_transactions_from_reports", "hideTransactionsFromReports"),
+}
+_RATE_FIELDS = {
+    "apr": "apr",
+    "interest_rate": "interestRate",
+    "interest_rate_type": "interestRateType",
+    "minimum_payment": "minimumPayment",
+    "planned_payment": "plannedPayment",
+    "credit_limit": "limit",
+    "exclude_from_debt_paydown": "excludeFromDebtPaydown",
+}
+
+
+def _validate_rate_fields(values: Dict[str, object]) -> None:
+    for field in ("apr", "interest_rate"):
+        rate = values.get(field)
+        if rate is not None and not 0 <= rate <= 100:
+            raise ValueError(
+                f"{field} must be a percentage between 0 and 100 "
+                f"(4.5 means 4.5%), got {rate}"
+            )
+    for field in ("minimum_payment", "planned_payment", "credit_limit"):
+        amount = values.get(field)
+        if amount is not None and amount < 0:
+            raise ValueError(f"{field} must not be negative, got {amount}")
+    rate_type = values.get("interest_rate_type")
+    if rate_type is not None and rate_type not in INTEREST_RATE_TYPES:
+        raise ValueError(
+            f"interest_rate_type must be one of {', '.join(INTEREST_RATE_TYPES)}, "
+            f"got {rate_type!r}"
+        )
 
 
 class BalanceCorrections(RootModel[Dict[date, Decimal]]):
@@ -103,6 +185,10 @@ async def get_accounts() -> str:
                 "is_manual": account.get("isManual", False),
                 "last_updated_at": account.get("displayLastUpdatedAt"),
                 "sync": _sync_status(account),
+                "apr": account.get("apr"),
+                "interest_rate": account.get("interestRate"),
+                "minimum_payment": account.get("minimumPayment"),
+                "credit_limit": account.get("limit"),
             }
             account_list.append(account_info)
 
@@ -122,15 +208,24 @@ async def update_account(
     include_in_net_worth: Optional[bool] = None,
     hide_from_summary_list: Optional[bool] = None,
     hide_transactions_from_reports: Optional[bool] = None,
+    apr: Optional[float] = None,
+    interest_rate: Optional[float] = None,
+    interest_rate_type: Optional[str] = None,
+    minimum_payment: Optional[float] = None,
+    planned_payment: Optional[float] = None,
+    credit_limit: Optional[float] = None,
+    exclude_from_debt_paydown: Optional[bool] = None,
     dry_run: bool = False,
 ) -> str:
-    """Update an account's name, balance, type or visibility settings.
+    """Update an account's name, balance, type, visibility, rate or payments.
 
     Fills a gap that otherwise forces a trip to the Monarch UI: renaming a
     generically named account, excluding a custodial account from net worth,
-    or correcting the balance of an account whose institution reports nothing.
+    correcting the balance of an account whose institution reports nothing,
+    or recording the interest rate an institution does not sync.
 
     Only the fields you pass are changed; omitted fields are left alone.
+    Rates are percentages: 29.99 means 29.99%.
 
     Args:
         account_id: The account to update (see get_accounts).
@@ -154,33 +249,58 @@ async def update_account(
             counting.
         hide_transactions_from_reports: Exclude the account's transactions from
             budgets and reports, without touching net worth.
+        apr: Credit card APR, as a percentage.
+        interest_rate: Interest rate as a percentage. On loans and other
+            liabilities this is the loan rate; on checking and savings
+            accounts Monarch shows it as the APY.
+        interest_rate_type: Loan rate type: "fixed", "variable" or
+            "not_sure".
+        minimum_payment: Minimum monthly payment on a debt.
+        planned_payment: Monthly amount you plan to pay, used by Monarch's
+            debt paydown projection (see get_debt_paydown).
+        credit_limit: Credit limit on a card or line of credit.
+        exclude_from_debt_paydown: Leave this debt out of the paydown
+            projection.
         dry_run: If True, report the current and proposed values without
             writing anything.
 
     Returns:
         The updated account, or the planned change when dry_run is True.
     """
-    fields = {
-        "account_name": name,
-        "account_balance": balance,
+    basic = {
+        "name": name,
+        "balance": balance,
         "account_type": account_type,
         "account_sub_type": account_sub_type,
         "include_in_net_worth": include_in_net_worth,
         "hide_from_summary_list": hide_from_summary_list,
         "hide_transactions_from_reports": hide_transactions_from_reports,
     }
-    changes = {k: v for k, v in fields.items() if v is not None}
-    if not changes:
+    rates = {
+        "apr": apr,
+        "interest_rate": interest_rate,
+        "interest_rate_type": interest_rate_type,
+        "minimum_payment": minimum_payment,
+        "planned_payment": planned_payment,
+        "credit_limit": credit_limit,
+        "exclude_from_debt_paydown": exclude_from_debt_paydown,
+    }
+    changes = {
+        _BASIC_FIELDS[k][0]: v for k, v in basic.items() if v is not None
+    }
+    rate_changes = {k: v for k, v in rates.items() if v is not None}
+    if not changes and not rate_changes:
         return json_error(
             "update_account",
             ValueError(
-                "No fields to update. Pass at least one of: name, balance, "
-                "account_type, account_sub_type, include_in_net_worth, "
-                "hide_from_summary_list, hide_transactions_from_reports."
+                "No fields to update. Pass at least one of: "
+                + ", ".join([*_BASIC_FIELDS, *_RATE_FIELDS])
+                + "."
             ),
         )
 
     try:
+        _validate_rate_fields(rate_changes)
         client = await get_monarch_client()
 
         if dry_run:
@@ -209,32 +329,62 @@ async def update_account(
                         "hide_transactions_from_reports": current.get(
                             "hideTransactionsFromReports"
                         ),
+                        "apr": current.get("apr"),
+                        "interest_rate": current.get("interestRate"),
+                        "minimum_payment": current.get("minimumPayment"),
+                        "credit_limit": current.get("limit"),
                     },
-                    "proposed": changes,
+                    "proposed": {**changes, **rate_changes},
                 }
             )
 
-        result = await client.update_account(account_id=account_id, **changes)
+        if rate_changes:
+            # The library's update_account cannot send these fields, so the
+            # whole update goes in one request with the same mutation.
+            account_input: Dict[str, object] = {"id": account_id}
+            for arg, value in basic.items():
+                if value is not None:
+                    account_input[_BASIC_FIELDS[arg][1]] = value
+            for arg, value in rate_changes.items():
+                account_input[_RATE_FIELDS[arg]] = value
+            result = await client.gql_call(
+                operation="Common_UpdateAccount",
+                graphql_query=UPDATE_ACCOUNT_MUTATION,
+                variables={"input": account_input},
+            )
+        else:
+            result = await client.update_account(account_id=account_id, **changes)
         errors = payload_errors(result, "updateAccount")
         if errors:
             return json_rejected("update_account", errors)
 
         payload = (result or {}).get("updateAccount") or {}
         account = payload.get("account") or {}
+        summary = {
+            "name": account.get("displayName"),
+            "balance": account.get("currentBalance"),
+            "include_in_net_worth": account.get("includeInNetWorth"),
+            "hide_from_summary_list": account.get("hideFromList"),
+            "hide_transactions_from_reports": account.get(
+                "hideTransactionsFromReports"
+            ),
+        }
+        if rate_changes:
+            summary.update({
+                "apr": account.get("apr"),
+                "interest_rate": account.get("interestRate"),
+                "interest_rate_type": account.get("interestRateType"),
+                "minimum_payment": account.get("minimumPayment"),
+                "planned_payment": account.get("plannedPayment"),
+                "credit_limit": account.get("limit"),
+                "exclude_from_debt_paydown": account.get("excludeFromDebtPaydown"),
+            })
         return json_success(
             {
                 "updated": True,
                 "account_id": account_id,
-                "applied": changes,
-                "account": {
-                    "name": account.get("displayName"),
-                    "balance": account.get("currentBalance"),
-                    "include_in_net_worth": account.get("includeInNetWorth"),
-                    "hide_from_summary_list": account.get("hideFromList"),
-                    "hide_transactions_from_reports": account.get(
-                        "hideTransactionsFromReports"
-                    ),
-                },
+                "applied": {**changes, **rate_changes},
+                "account": summary,
             }
         )
     except Exception as e:

@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from monarch_mcp_server.tools.accounts import (
     get_accounts,
     get_account_holdings,
@@ -390,3 +392,139 @@ class TestUpdateAccount:
         # (see #125), rather than the json_error shape used for exceptions.
         assert result["success"] is False
         assert "invalid account type" in json.dumps(result)
+
+
+def _rate_mutation_result(**account):
+    return {"updateAccount": {"account": {"id": "acc-1", **account}, "errors": None}}
+
+
+def _sent_input(mock_client):
+    return mock_client.gql_call.await_args.kwargs["variables"]["input"]
+
+
+class TestUpdateAccountRates:
+    """Interest rates and payments, which the library's update_account cannot
+    send, go through the same Common_UpdateAccount mutation directly."""
+
+    async def test_sets_credit_card_apr(self, mock_monarch_client):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result(apr=29.99)
+
+        result = json.loads(await update_account(account_id="acc-1", apr=29.99))
+
+        assert result["updated"] is True
+        assert result["account"]["apr"] == 29.99
+        assert _sent_input(mock_monarch_client) == {"id": "acc-1", "apr": 29.99}
+        assert (mock_monarch_client.gql_call.await_args.kwargs["operation"]
+                == "Common_UpdateAccount")
+        mock_monarch_client.update_account.assert_not_awaited()
+
+    async def test_maps_every_rate_field_to_the_api_name(self, mock_monarch_client):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result()
+
+        await update_account(
+            account_id="acc-1",
+            interest_rate=6.5,
+            interest_rate_type="variable",
+            minimum_payment=250.0,
+            planned_payment=400.0,
+            credit_limit=8400.0,
+            exclude_from_debt_paydown=True,
+        )
+
+        assert _sent_input(mock_monarch_client) == {
+            "id": "acc-1",
+            "interestRate": 6.5,
+            "interestRateType": "variable",
+            "minimumPayment": 250.0,
+            "plannedPayment": 400.0,
+            "limit": 8400.0,
+            "excludeFromDebtPaydown": True,
+        }
+
+    async def test_basic_fields_travel_in_the_same_request(self, mock_monarch_client):
+        """Mixing a rename with a rate is one write, not two that can half-apply."""
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result()
+
+        await update_account(
+            account_id="acc-1", name="U.S. Bank Visa (...0852)", apr=29.99,
+            include_in_net_worth=False,
+        )
+
+        assert _sent_input(mock_monarch_client) == {
+            "id": "acc-1",
+            "name": "U.S. Bank Visa (...0852)",
+            "includeInNetWorth": False,
+            "apr": 29.99,
+        }
+        mock_monarch_client.update_account.assert_not_awaited()
+
+    async def test_zero_is_a_real_value(self, mock_monarch_client):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result()
+
+        await update_account(account_id="acc-1", interest_rate=0.0, minimum_payment=0.0)
+
+        sent = _sent_input(mock_monarch_client)
+        assert sent["interestRate"] == 0.0
+        assert sent["minimumPayment"] == 0.0
+
+    @pytest.mark.parametrize("kwargs", [
+        {"apr": 101},
+        {"apr": -1},
+        {"interest_rate": 250.0},
+        {"minimum_payment": -5.0},
+        {"credit_limit": -1.0},
+        {"interest_rate_type": "FIXED"},
+        {"interest_rate_type": "adjustable"},
+    ])
+    async def test_rejects_invalid_values_before_writing(
+        self, mock_monarch_client, kwargs
+    ):
+        result = json.loads(await update_account(account_id="acc-1", **kwargs))
+
+        assert result["error"] is True
+        mock_monarch_client.gql_call.assert_not_awaited()
+        mock_monarch_client.update_account.assert_not_awaited()
+
+    async def test_dry_run_shows_current_rates_without_writing(
+        self, mock_monarch_client
+    ):
+        result = json.loads(
+            await update_account(account_id="acc-1", apr=29.99, dry_run=True)
+        )
+
+        assert result["dry_run"] is True
+        assert "apr" in result["current"]
+        assert result["proposed"] == {"apr": 29.99}
+        mock_monarch_client.gql_call.assert_not_awaited()
+
+    async def test_monarch_rejection_is_surfaced(self, mock_monarch_client):
+        mock_monarch_client.gql_call.return_value = {"updateAccount": {
+            "account": None,
+            "errors": {"message": "apr is not valid for this account",
+                       "fieldErrors": [{"field": "apr", "messages": ["invalid"]}]},
+        }}
+
+        result = json.loads(await update_account(account_id="acc-1", apr=29.99))
+
+        assert result["success"] is False
+        assert "apr is not valid" in json.dumps(result)
+
+
+class TestGetAccountsRates:
+    async def test_includes_rate_and_payment_fields(self, mock_monarch_client):
+        mock_monarch_client.get_accounts.return_value = {"accounts": [{
+            "id": "acc-9",
+            "displayName": "U.S. Bank Visa",
+            "type": {"name": "credit"},
+            "apr": 29.99,
+            "interestRate": None,
+            "minimumPayment": 35.0,
+            "limit": 8400.0,
+        }]}
+
+        account = json.loads(await get_accounts())[0]
+
+        assert account["apr"] == 29.99
+        assert account["interest_rate"] is None
+        assert account["minimum_payment"] == 35.0
+        assert account["credit_limit"] == 8400.0

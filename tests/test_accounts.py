@@ -622,3 +622,113 @@ class TestGetAccountsNotesAndBudget:
 
         assert rows[0]["name"] == "Checking"
         assert "notes" not in rows[0]
+
+
+class TestUpdateAccountBusinessInvertAndClose:
+    """Account-level business, balance inversion and closing/reopening, all
+    sent through Common_UpdateAccount as Monarch's own account form does."""
+
+    async def test_sets_account_business(self, mock_monarch_client):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result(
+            businessEntity={"id": "biz_1", "name": "Zinala Baking Supply"})
+
+        result = json.loads(await update_account(
+            account_id="acc-1", business_entity_id="biz_1"))
+
+        assert _sent_input(mock_monarch_client) == {
+            "id": "acc-1", "businessEntityId": "biz_1"}
+        assert result["account"]["business_entity"] == "Zinala Baking Supply"
+        assert result["account"]["business_entity_id"] == "biz_1"
+
+    async def test_none_removes_account_business(self, mock_monarch_client):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result()
+
+        await update_account(account_id="acc-1", business_entity_id="None")
+
+        assert _sent_input(mock_monarch_client) == {
+            "id": "acc-1", "businessEntityId": None}
+
+    async def test_blank_business_is_refused(self, mock_monarch_client):
+        result = json.loads(await update_account(
+            account_id="acc-1", business_entity_id="  "))
+
+        assert result["error"] is True
+        _assert_no_update_sent(mock_monarch_client)
+
+    async def test_invert_synced_balance(self, mock_monarch_client):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result(
+            invertSyncedBalance=True)
+
+        result = json.loads(await update_account(
+            account_id="acc-1", invert_synced_balance=True))
+
+        assert _sent_input(mock_monarch_client) == {
+            "id": "acc-1", "invertSyncedBalance": True}
+        assert result["account"]["invert_synced_balance"] is True
+
+    async def test_close_sends_the_closing_date(self, mock_monarch_client):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result(
+            deactivatedAt="2026-11-30")
+
+        result = json.loads(await update_account(
+            account_id="acc-1", close_account_on="2026-11-30"))
+
+        assert _sent_input(mock_monarch_client) == {
+            "id": "acc-1", "deactivatedAt": "2026-11-30"}
+        assert result["account"]["closed_on"] == "2026-11-30"
+
+    async def test_reopen_clears_the_closing_date(self, mock_monarch_client):
+        mock_monarch_client.gql_call.return_value = _rate_mutation_result(
+            deactivatedAt=None)
+
+        await update_account(account_id="acc-1", reopen_account=True)
+
+        assert _sent_input(mock_monarch_client) == {
+            "id": "acc-1", "deactivatedAt": None}
+
+    async def test_reopen_false_sends_nothing(self, mock_monarch_client):
+        result = json.loads(await update_account(
+            account_id="acc-1", reopen_account=False))
+
+        assert result["error"] is True
+        _assert_no_update_sent(mock_monarch_client)
+
+    @pytest.mark.parametrize("kwargs", [
+        {"close_account_on": "2026-11-30", "reopen_account": True},
+        {"close_account_on": "11/30/2026"},
+        {"close_account_on": "2999-01-01"},
+    ])
+    async def test_invalid_close_requests_are_refused(
+        self, mock_monarch_client, kwargs
+    ):
+        result = json.loads(await update_account(account_id="acc-1", **kwargs))
+
+        assert result["error"] is True
+        _assert_no_update_sent(mock_monarch_client)
+
+    async def test_dry_run_does_not_close(self, mock_monarch_client):
+        result = json.loads(await update_account(
+            account_id="acc-1", close_account_on="2026-11-30", dry_run=True))
+
+        assert result["dry_run"] is True
+        assert result["proposed"] == {"close_account_on": "2026-11-30"}
+        _assert_no_update_sent(mock_monarch_client)
+
+
+class TestGetAccountsBusinessAndState:
+    async def test_includes_business_invert_and_closed_on(self, mock_monarch_client):
+        mock_monarch_client.get_accounts.return_value = {"accounts": [
+            {"id": "acc-1", "displayName": "U.S. Bank (...8995)"},
+        ]}
+        mock_monarch_client.gql_call.return_value = {"accounts": [{
+            "id": "acc-1", "notes": None, "hideInBudget": False,
+            "invertSyncedBalance": False, "deactivatedAt": None,
+            "businessEntity": {"id": "biz_1", "name": "Zinala Baking Supply"},
+        }]}
+
+        row = json.loads(await get_accounts())[0]
+
+        assert row["business_entity"] == "Zinala Baking Supply"
+        assert row["business_entity_id"] == "biz_1"
+        assert row["invert_synced_balance"] is False
+        assert row["closed_on"] is None

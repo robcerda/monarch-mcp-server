@@ -22,7 +22,8 @@ logger = logging.getLogger(__name__)
 
 
 # Same operation the library's update_account sends, but carrying the fields
-# the library cannot write (rates, payments, notes, paydown budgeting). Rates
+# the library cannot write (rates, payments, notes, paydown budgeting,
+# business, balance inversion, closing/reopening). Rates
 # are percentages (4.5 means 4.5%), as Monarch's own account form enters them.
 UPDATE_ACCOUNT_MUTATION = gql("""
 mutation Common_UpdateAccount($input: UpdateAccountMutationInput!) {
@@ -36,6 +37,13 @@ mutation Common_UpdateAccount($input: UpdateAccountMutationInput!) {
       hideTransactionsFromReports
       hideInBudget
       notes
+      invertSyncedBalance
+      deactivatedAt
+      businessEntity {
+        id
+        name
+        __typename
+      }
       apr
       interestRate
       interestRateType
@@ -85,7 +93,20 @@ _DIRECT_FIELDS = {
     "planned_payment": "plannedPayment",
     "credit_limit": "limit",
     "exclude_from_debt_paydown": "excludeFromDebtPaydown",
+    "business_entity_id": "businessEntityId",
+    "invert_synced_balance": "invertSyncedBalance",
+    # Closing and reopening are both a write to deactivatedAt.
+    "close_account_on": "deactivatedAt",
+    "reopen_account": "deactivatedAt",
 }
+
+
+def _api_value(arg: str, value: object) -> object:
+    if arg == "business_entity_id":
+        return None if str(value).strip().lower() == "none" else str(value).strip()
+    if arg == "reopen_account":
+        return None
+    return value
 
 
 # The library's GetAccounts query does not select these.
@@ -95,6 +116,13 @@ query MCP_GetAccountExtras {
     id
     notes
     hideInBudget
+    invertSyncedBalance
+    deactivatedAt
+    businessEntity {
+      id
+      name
+      __typename
+    }
     __typename
   }
 }
@@ -102,7 +130,7 @@ query MCP_GetAccountExtras {
 
 
 async def _account_extras(client) -> Dict[str, Dict[str, object]]:
-    """notes and skip_paydown_budgeting per account id, or {} if the read fails.
+    """Per-account fields GetAccounts lacks, by account id; {} if the read fails.
 
     Best effort: a failure here must not break the account listing it
     supplements.
@@ -117,12 +145,39 @@ async def _account_extras(client) -> Dict[str, Dict[str, object]]:
             str(a.get("id")): {
                 "notes": a.get("notes"),
                 "skip_paydown_budgeting": a.get("hideInBudget"),
+                "invert_synced_balance": a.get("invertSyncedBalance"),
+                "business_entity": (a.get("businessEntity") or {}).get("name"),
+                "business_entity_id": (a.get("businessEntity") or {}).get("id"),
+                "closed_on": a.get("deactivatedAt"),
             }
             for a in (result or {}).get("accounts") or []
         }
     except Exception:
-        logger.warning("Could not read account notes/skip_paydown_budgeting", exc_info=True)
+        logger.warning("Could not read account extras (notes, business, ...)", exc_info=True)
         return {}
+
+
+def _validate_direct_fields(values: Dict[str, object]) -> None:
+    if "close_account_on" in values and "reopen_account" in values:
+        raise ValueError("Pass close_account_on or reopen_account, not both.")
+    business = values.get("business_entity_id")
+    if business is not None and not str(business).strip():
+        raise ValueError(
+            'business_entity_id must not be blank. Pass a business id, or '
+            '"none" to remove the business.'
+        )
+    closed = values.get("close_account_on")
+    if closed is not None:
+        try:
+            closed_on = date.fromisoformat(str(closed))
+        except ValueError:
+            raise ValueError(
+                f"close_account_on must be a date as YYYY-MM-DD, got {closed!r}"
+            ) from None
+        if closed_on > date.today():
+            raise ValueError(
+                f"close_account_on cannot be in the future, got {closed}"
+            )
 
 
 def _validate_rate_fields(values: Dict[str, object]) -> None:
@@ -262,9 +317,14 @@ async def update_account(
     planned_payment: Optional[float] = None,
     credit_limit: Optional[float] = None,
     exclude_from_debt_paydown: Optional[bool] = None,
+    business_entity_id: Optional[str] = None,
+    invert_synced_balance: Optional[bool] = None,
+    close_account_on: Optional[str] = None,
+    reopen_account: bool = False,
     dry_run: bool = False,
 ) -> str:
-    """Update an account's name, notes, balance, type, visibility, rate or payments.
+    """Update an account's name, notes, balance, type, visibility, rate,
+    payments or business, or close/reopen it.
 
     Fills a gap that otherwise forces a trip to the Monarch UI: renaming a
     generically named account, excluding a custodial account from net worth,
@@ -315,6 +375,19 @@ async def update_account(
         credit_limit: Credit limit on a card or line of credit.
         exclude_from_debt_paydown: Leave this debt out of the paydown
             projection.
+        business_entity_id: Business the account belongs to (id from
+            get_business_entities), or "none" to remove it. This is the
+            account-level setting; transactions keep their own business
+            (see set_business_entity).
+        invert_synced_balance: Flip the sign of the synced balance, for an
+            institution that reports it the wrong way round.
+        close_account_on: Close the account as of this date (YYYY-MM-DD, not
+            in the future). Per Monarch, the account stops syncing, its
+            balance is set to $0 on that date (history stays in net worth),
+            and funds it holds in goals are withdrawn from them. Reopening
+            restores syncing but does not put goal funds back. Prefer
+            dry_run first.
+        reopen_account: Reopen a closed account.
         dry_run: If True, report the current and proposed values without
             writing anything.
 
@@ -340,6 +413,10 @@ async def update_account(
         "planned_payment": planned_payment,
         "credit_limit": credit_limit,
         "exclude_from_debt_paydown": exclude_from_debt_paydown,
+        "business_entity_id": business_entity_id,
+        "invert_synced_balance": invert_synced_balance,
+        "close_account_on": close_account_on,
+        "reopen_account": True if reopen_account else None,
     }
     changes = {
         _BASIC_FIELDS[k][0]: v for k, v in basic.items() if v is not None
@@ -356,6 +433,7 @@ async def update_account(
         )
 
     try:
+        _validate_direct_fields(direct_changes)
         _validate_rate_fields(direct_changes)
         client = await get_monarch_client()
 
@@ -404,7 +482,7 @@ async def update_account(
                 if value is not None:
                     account_input[_BASIC_FIELDS[arg][1]] = value
             for arg, value in direct_changes.items():
-                account_input[_DIRECT_FIELDS[arg]] = value
+                account_input[_DIRECT_FIELDS[arg]] = _api_value(arg, value)
             result = await client.gql_call(
                 operation="Common_UpdateAccount",
                 graphql_query=UPDATE_ACCOUNT_MUTATION,
@@ -431,6 +509,10 @@ async def update_account(
             summary.update({
                 "notes": account.get("notes"),
                 "skip_paydown_budgeting": account.get("hideInBudget"),
+                "invert_synced_balance": account.get("invertSyncedBalance"),
+                "business_entity": (account.get("businessEntity") or {}).get("name"),
+                "business_entity_id": (account.get("businessEntity") or {}).get("id"),
+                "closed_on": account.get("deactivatedAt"),
                 "apr": account.get("apr"),
                 "interest_rate": account.get("interestRate"),
                 "interest_rate_type": account.get("interestRateType"),

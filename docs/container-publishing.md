@@ -18,6 +18,10 @@ Images receive the release tag (for example, `v1.2.3`) and `sha-<short-commit>`.
 Stable releases also update `latest`; prereleases do not. Draft releases do not
 trigger a build until published.
 
+For both releases and manual builds, the selected commit must be in the default
+branch's history. A branch or tag pointing to an unmerged commit fails the
+publishing check.
+
 ## Build manually
 
 Open **Actions → Build and Push Container → Run workflow** and select a branch.

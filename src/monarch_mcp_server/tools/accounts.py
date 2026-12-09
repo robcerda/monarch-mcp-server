@@ -1,8 +1,9 @@
 """Account management tools."""
 
+import asyncio
 import json
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Dict, List, Optional
 
@@ -16,6 +17,7 @@ from monarch_mcp_server.helpers import (
     json_success,
     payload_errors,
 )
+from monarch_mcp_server.spikes import detect_settlement_spikes
 
 logger = logging.getLogger(__name__)
 
@@ -332,6 +334,65 @@ async def get_account_balance_history(account_id: str) -> str:
         return json_success(formatted)
     except Exception as e:
         return json_error("get_account_balance_history", e)
+
+
+@mcp.tool()
+async def find_settlement_spikes(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    min_amount: float = 1000.0,
+    tolerance: float = 0.15,
+    max_lag_days: int = 4,
+) -> str:
+    """
+    Find one-day net-worth spikes caused by transfers or trades settling on
+    different days in different accounts, and propose corrections. Read-only.
+
+    A spike is a net-worth jump on day D that reverts within max_lag_days.
+    The "lagging legs" are accounts whose move on the revert day should have
+    landed on D. Their proposed balances are in `corrections`, keyed by
+    account id, ready to pass (as JSON) to upload_account_balance_history.
+
+    Args:
+        start_date: Earliest spike date to report, YYYY-MM-DD (default: 90 days ago)
+        end_date: Latest spike date to report, YYYY-MM-DD (default: today)
+        min_amount: Ignore moves smaller than this many dollars
+        tolerance: Fraction by which the revert/legs may differ from the spike
+        max_lag_days: Longest settlement gap to consider (4 covers weekends)
+    """
+    try:
+        start = start_date or (date.today() - timedelta(days=90)).isoformat()
+        client = await get_monarch_client()
+        accounts = [
+            a for a in (await client.get_accounts()).get("accounts", [])
+            if a.get("includeInNetWorth", True)
+        ]
+        raw = await asyncio.gather(
+            *(client.get_account_history(account_id=int(a["id"])) for a in accounts)
+        )
+        histories = {
+            str(a["id"]): {
+                s["date"]: s["signedBalance"]
+                for s in snaps
+                if s.get("date") and s.get("signedBalance") is not None
+            }
+            for a, snaps in zip(accounts, raw)
+        }
+        names = {str(a["id"]): a.get("displayName") or a.get("name") or str(a["id"]) for a in accounts}
+        market = {
+            str(a["id"]) for a in accounts
+            if (a.get("type") or {}).get("name") == "brokerage"
+        }
+
+        result = detect_settlement_spikes(
+            histories, names,
+            start_date=start, end_date=end_date,
+            min_amount=min_amount, tolerance=tolerance, max_lag_days=max_lag_days,
+            market_accounts=market,
+        )
+        return json_success({"window": {"start": start, "end": end_date}, **result})
+    except Exception as e:
+        return json_error("find_settlement_spikes", e)
 
 
 @mcp.tool()

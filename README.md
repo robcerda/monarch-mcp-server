@@ -536,6 +536,7 @@ live tool registry and the functions' signatures, so it does not drift.
 | `debug_session_loading` | Diagnose session loading problems | None |
 | `delete_transaction` | Delete a transaction from Monarch Money | `transaction_id` |
 | `delete_transaction_rule` | Delete a transaction rule | `rule_id` |
+| `find_settlement_spikes` | Find one-day net-worth spikes from transfers settling on different days, with proposed balance corrections (read-only) | `start_date`?, `end_date`?, `min_amount`?, `tolerance`?, `max_lag_days`? |
 | `get_account_balance_history` | Get historical balance data for a specific account | `account_id` |
 | `get_account_holdings` | Get investment holdings for a specific account | `account_id` |
 | `get_account_sync_health` | Report the health of each linked institution connection | `stale_after_days`? |

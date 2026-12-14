@@ -1,5 +1,6 @@
 """Tests for the merchant logo tools."""
 
+import inspect
 import json
 import struct
 import zlib
@@ -21,6 +22,52 @@ PNG_64 = (
     + (256).to_bytes(4, "big") + b"\x08\x06\x00\x00\x00" + b"\x00" * 32
 )
 MERCHANT = {"merchant": {"id": "m1", "name": "Example Store", "logoUrl": None}}
+PUBLIC_IP = "93.184.216.34"
+IMG_URL = "https://cdn.example/logo.png"
+
+
+def _guarded(routes, dns=None, seen=None):
+    """PublicHTTPSTransport over a mock network.
+
+    routes maps the URL as the caller wrote it (rebuilt from the Host header,
+    since the guard rewrites the URL to the checked IP) to a response or an
+    exception. dns maps a host to its addresses or to an exception; any other
+    host resolves to PUBLIC_IP. seen, if given, collects what reached the
+    network: (pinned URL, Host header, SNI).
+    """
+    def handler(request):
+        if seen is not None:
+            seen.append((str(request.url), request.headers["host"],
+                         request.extensions.get("sni_hostname")))
+        url = f"https://{request.headers['host']}{request.url.raw_path.decode()}"
+        result = routes.get(url)
+        if result is None:
+            return httpx.Response(404)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def resolve(host, port):
+        answer = (dns or {}).get(host, [PUBLIC_IP])
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return ml.PublicHTTPSTransport(inner=httpx.MockTransport(handler), resolver=resolve)
+
+
+def _client_for(routes, **kwargs):
+    return httpx.AsyncClient(transport=_guarded(routes, **kwargs),
+                             follow_redirects=True, max_redirects=ml.MAX_REDIRECTS)
+
+
+def _use_network(monkeypatch, routes, **kwargs):
+    """Route the tool's own requests through _guarded."""
+    monkeypatch.setattr(ml, "_transport", lambda: _guarded(routes, **kwargs))
+
+
+def _serve_image(monkeypatch, data, url=IMG_URL):
+    _use_network(monkeypatch, {url: httpx.Response(200, content=data)})
 
 
 class TestSniff:
@@ -66,34 +113,34 @@ class TestSetMerchantLogo:
         assert none["error"] and "exactly one" in none["message"]
         assert two["error"] and "exactly one" in two["message"]
 
-    async def test_image_path_refuses_non_image(self, tmp_path):
-        secret = tmp_path / "id_rsa"
-        secret.write_text("-----BEGIN OPENSSH PRIVATE KEY-----")
+    def test_has_no_local_file_source(self):
+        assert set(inspect.signature(set_merchant_logo).parameters) == {
+            "merchant_id", "image_url", "domain", "circle_safe", "pad_color", "dry_run"}
+
+    async def test_url_serving_a_non_image_is_refused(self, monkeypatch):
+        _serve_image(monkeypatch, b"-----BEGIN OPENSSH PRIVATE KEY-----")
         client = AsyncMock()
         client.gql_call.return_value = MERCHANT
         upload = AsyncMock()
         with patch.object(ml, "get_monarch_client", AsyncMock(return_value=client)), \
              patch.object(ml, "upload_to_cloudinary", upload):
             out = json.loads(
-                await set_merchant_logo(
-                    merchant_id="m1", image_path=str(secret), dry_run=False
-                )
+                await set_merchant_logo(merchant_id="m1", image_url=IMG_URL, dry_run=False)
             )
-        assert out["error"] and "not a PNG" in out["message"]
+        assert out["error"] and "did not return a PNG" in out["message"]
         upload.assert_not_called()
         assert client.gql_call.await_count == 1  # only the read
 
     async def test_dry_run_writes_preview_and_never_writes(self, tmp_path, monkeypatch):
         monkeypatch.setattr(ml, "PREVIEW_DIR", tmp_path / "previews")
-        img = tmp_path / "logo.png"
-        img.write_bytes(PNG_64)
+        _serve_image(monkeypatch, PNG_64)
         client = AsyncMock()
         client.gql_call.return_value = MERCHANT
         upload = AsyncMock()
         with patch.object(ml, "get_monarch_client", AsyncMock(return_value=client)), \
              patch.object(ml, "upload_to_cloudinary", upload):
             out = json.loads(
-                await set_merchant_logo(merchant_id="m1", image_path=str(img))
+                await set_merchant_logo(merchant_id="m1", image_url=IMG_URL)
             )
         assert out["dry_run"] is True
         assert out["merchant_name"] == "Example Store"
@@ -108,8 +155,7 @@ class TestSetMerchantLogo:
     ):
         # circle_safe upscales to a 512 canvas; a 32px favicon must still warn.
         monkeypatch.setattr(ml, "PREVIEW_DIR", tmp_path / "previews")
-        img = tmp_path / "tiny.png"
-        img.write_bytes(PNG_64)
+        _serve_image(monkeypatch, PNG_64)
         padded = PNG_64[:16] + (512).to_bytes(4, "big") * 2 + PNG_64[24:]
         dims = iter([(32, 32), (512, 512)])
         monkeypatch.setattr(ml, "image_dimensions", lambda data, mime: next(dims))
@@ -119,16 +165,15 @@ class TestSetMerchantLogo:
         with patch.object(ml, "get_monarch_client", AsyncMock(return_value=client)):
             out = json.loads(
                 await set_merchant_logo(
-                    merchant_id="m1", image_path=str(img), circle_safe=True
+                    merchant_id="m1", image_url=IMG_URL, circle_safe=True
                 )
             )
         assert out["source_dimensions"] == "32x32"
         assert out["dimensions"] == "512x512"
         assert "32x32" in out["warning"]
 
-    async def test_live_run_uploads_then_sets_logo(self, tmp_path):
-        img = tmp_path / "logo.png"
-        img.write_bytes(PNG_64)
+    async def test_live_run_uploads_then_sets_logo(self, monkeypatch):
+        _serve_image(monkeypatch, PNG_64)
         info = {
             "path": "https://api.cloudinary.com/v1_1/demo/image/upload",
             "requestParams": {"timestamp": 1, "folder": "f", "signature": "s",
@@ -148,7 +193,7 @@ class TestSetMerchantLogo:
              patch.object(ml, "upload_to_cloudinary", upload):
             out = json.loads(
                 await set_merchant_logo(
-                    merchant_id="m1", image_path=str(img), dry_run=False
+                    merchant_id="m1", image_url=IMG_URL, dry_run=False
                 )
             )
         assert out["success"] is True
@@ -161,9 +206,8 @@ class TestSetMerchantLogo:
             "cloudinaryPublicId": "production/merchant_logos/custom/u/abc",
         }
 
-    async def test_payload_rejection_is_reported_as_failure(self, tmp_path):
-        img = tmp_path / "logo.png"
-        img.write_bytes(PNG_64)
+    async def test_payload_rejection_is_reported_as_failure(self, monkeypatch):
+        _serve_image(monkeypatch, PNG_64)
         client = AsyncMock()
         client.gql_call.side_effect = [
             MERCHANT,
@@ -175,7 +219,7 @@ class TestSetMerchantLogo:
              patch.object(ml, "upload_to_cloudinary", AsyncMock(return_value="pid")):
             out = json.loads(
                 await set_merchant_logo(
-                    merchant_id="m1", image_path=str(img), dry_run=False
+                    merchant_id="m1", image_url=IMG_URL, dry_run=False
                 )
             )
         assert out["success"] is False
@@ -440,9 +484,8 @@ class TestIcoToPng:
 
 
 class TestSetMerchantLogoIco:
-    async def test_ico_is_uploaded_as_png_without_circle_safe(self, tmp_path):
-        img = tmp_path / "favicon.ico"
-        img.write_bytes(_ico([(48, 48, 32, _bmp32_entry(48, 48, _gradient))]))
+    async def test_ico_is_uploaded_as_png_without_circle_safe(self, monkeypatch):
+        _serve_image(monkeypatch, _ico([(48, 48, 32, _bmp32_entry(48, 48, _gradient))]))
         info = {"path": "/v1_1/monarch-money/image/upload/", "requestParams": {}}
         client = AsyncMock()
         client.gql_call.side_effect = [
@@ -455,7 +498,7 @@ class TestSetMerchantLogoIco:
         with patch.object(ml, "get_monarch_client", AsyncMock(return_value=client)), \
              patch.object(ml, "upload_to_cloudinary", upload):
             out = json.loads(await set_merchant_logo(
-                merchant_id="m1", image_path=str(img), dry_run=False))
+                merchant_id="m1", image_url=IMG_URL, dry_run=False))
         assert out["success"] is True
         assert out["mime_type"] == "image/png"
         assert out["source_dimensions"] == "48x48"
@@ -465,13 +508,12 @@ class TestSetMerchantLogoIco:
 
     async def test_ico_dry_run_preview_is_png(self, tmp_path, monkeypatch):
         monkeypatch.setattr(ml, "PREVIEW_DIR", tmp_path / "previews")
-        img = tmp_path / "favicon.ico"
-        img.write_bytes(_ico([(32, 32, 32, _bmp32_entry(32, 32, _gradient))]))
+        _serve_image(monkeypatch, _ico([(32, 32, 32, _bmp32_entry(32, 32, _gradient))]))
         client = AsyncMock()
         client.gql_call.return_value = MERCHANT
         with patch.object(ml, "get_monarch_client", AsyncMock(return_value=client)):
             out = json.loads(await set_merchant_logo(
-                merchant_id="m1", image_path=str(img)))
+                merchant_id="m1", image_url=IMG_URL))
         assert out["preview_path"].endswith("m1.png")
         assert out["mime_type"] == "image/png"
 
@@ -550,8 +592,7 @@ GIF = b"GIF89a" + b"\0" * 32
 class TestGif:
     async def test_gif_is_converted_to_png_in_dry_run(self, tmp_path, monkeypatch):
         monkeypatch.setattr(ml, "PREVIEW_DIR", tmp_path / "previews")
-        img = tmp_path / "logo.gif"
-        img.write_bytes(GIF)
+        _serve_image(monkeypatch, GIF)
         monkeypatch.setattr(ml, "_sips", lambda: "/usr/bin/sips")
         converted = []
         monkeypatch.setattr(
@@ -559,15 +600,14 @@ class TestGif:
         client = AsyncMock()
         client.gql_call.return_value = MERCHANT
         with patch.object(ml, "get_monarch_client", AsyncMock(return_value=client)):
-            out = json.loads(await set_merchant_logo(merchant_id="m1", image_path=str(img)))
+            out = json.loads(await set_merchant_logo(merchant_id="m1", image_url=IMG_URL))
         assert converted == [".gif"]
         assert out["mime_type"] == "image/png"
         assert out["dimensions"] == "256x256"
         assert out["preview_path"].endswith("m1.png")
 
-    async def test_gif_without_sips_is_refused_not_uploaded(self, tmp_path, monkeypatch):
-        img = tmp_path / "logo.gif"
-        img.write_bytes(GIF)
+    async def test_gif_without_sips_is_refused_not_uploaded(self, monkeypatch):
+        _serve_image(monkeypatch, GIF)
         monkeypatch.setattr(ml, "_sips", lambda: None)
         client = AsyncMock()
         client.gql_call.return_value = MERCHANT
@@ -575,7 +615,7 @@ class TestGif:
         with patch.object(ml, "get_monarch_client", AsyncMock(return_value=client)), \
              patch.object(ml, "upload_to_cloudinary", upload):
             out = json.loads(await set_merchant_logo(
-                merchant_id="m1", image_path=str(img), dry_run=False))
+                merchant_id="m1", image_url=IMG_URL, dry_run=False))
         assert out["error"] and "GIF" in out["message"] and "sips" in out["message"]
         upload.assert_not_called()
 
@@ -585,25 +625,13 @@ class TestGif:
 # ---------------------------------------------------------------------------
 
 
-def _client_for(routes):
-    """An httpx client whose responses come from {url: response-or-exception}."""
-    def handler(request):
-        result = routes.get(str(request.url))
-        if result is None:
-            return httpx.Response(404)
-        if isinstance(result, Exception):
-            raise result
-        return result
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True)
-
-
 class TestResolveDiagnostics:
     async def test_failure_lists_every_url_with_its_reason(self):
         routes = {
             "https://shop.example/": httpx.Response(403, text="denied"),
             "https://shop.example/apple-touch-icon.png": httpx.Response(
                 200, headers={"content-type": "text/html"}, text="<html>"),
-            "https://icons.duckduckgo.com/ip3/shop.example.ico": httpx.Response(
+            "https://shop.example/favicon.ico": httpx.Response(
                 200, headers={"content-type": "image/svg+xml"}, content=b"<svg/>"),
         }
         async with _client_for(routes) as http:
@@ -615,9 +643,9 @@ class TestResolveDiagnostics:
         tried = {t["url"]: t for t in err.sources_tried}
         apple = tried["https://shop.example/apple-touch-icon.png"]
         assert apple["status"] == 200 and "non-image content type text/html" in apple["result"]
-        ddg = tried["https://icons.duckduckgo.com/ip3/shop.example.ico"]
-        assert "not a PNG, JPEG, GIF, WebP or ICO" in ddg["result"]
-        assert "image/svg+xml" in ddg["result"]
+        fav = tried["https://shop.example/favicon.ico"]
+        assert "not a PNG, JPEG, GIF, WebP or ICO" in fav["result"]
+        assert "image/svg+xml" in fav["result"]
 
     async def test_status_size_and_network_errors_are_reported(self):
         home = ('<link rel="icon" href="/big.png" sizes="512x512">'
@@ -629,7 +657,7 @@ class TestResolveDiagnostics:
                 200, headers={"content-length": str(ml.MAX_IMAGE_BYTES + 1),
                               "content-type": "image/png"}, content=b"x"),
             "https://shop.example/apple-touch-icon.png": httpx.ConnectTimeout("slow"),
-            "https://icons.duckduckgo.com/ip3/shop.example.ico": httpx.Response(410),
+            "https://shop.example/favicon.ico": httpx.Response(410),
         }
         async with _client_for(routes) as http:
             with pytest.raises(ml.IconResolutionError) as exc:
@@ -641,7 +669,7 @@ class TestResolveDiagnostics:
         assert "larger than 5 MB" in tried["https://shop.example/big.png"]["result"]
         timeout = tried["https://shop.example/apple-touch-icon.png"]
         assert timeout["status"] is None and "ConnectTimeout" in timeout["result"]
-        assert tried["https://icons.duckduckgo.com/ip3/shop.example.ico"]["result"] == "HTTP 410"
+        assert tried["https://shop.example/favicon.ico"]["result"] == "HTTP 410"
 
     async def test_homepage_network_error_is_reported(self):
         routes = {"https://shop.example/": httpx.ReadTimeout("")}
@@ -663,12 +691,7 @@ class TestResolveDiagnostics:
         assert tried[-1] == {"url": url, "status": 200, "result": "used"}
 
     async def test_set_merchant_logo_error_payload_carries_diagnostics(self, monkeypatch):
-        routes = {"https://shop.example/": httpx.Response(403)}
-        real_client = httpx.AsyncClient
-        transport = _client_for(routes)._transport
-        monkeypatch.setattr(
-            ml.httpx, "AsyncClient",
-            lambda **kw: real_client(transport=transport, **kw))
+        _use_network(monkeypatch, {"https://shop.example/": httpx.Response(403)})
         client = AsyncMock()
         client.gql_call.return_value = MERCHANT
         with patch.object(ml, "get_monarch_client", AsyncMock(return_value=client)):
@@ -677,3 +700,180 @@ class TestResolveDiagnostics:
         assert "No usable raster icon found for shop.example" in out["message"]
         assert out["homepage"]["status"] == 403
         assert [t["result"] for t in out["sources_tried"]] == ["HTTP 404", "HTTP 404"]
+
+    async def test_only_the_sites_own_fallbacks_are_tried(self):
+        seen = []
+        routes = {"https://shop.example/": httpx.Response(200, text="<html></html>")}
+        async with _client_for(routes, seen=seen) as http:
+            with pytest.raises(ml.IconResolutionError) as exc:
+                await ml.resolve_from_domain(http, "shop.example")
+        assert [t["url"] for t in exc.value.sources_tried] == [
+            "https://shop.example/apple-touch-icon.png",
+            "https://shop.example/favicon.ico",
+        ]
+        assert {host for _, host, _ in seen} == {"shop.example"}
+
+    async def test_homepage_is_read_only_up_to_the_cap(self, monkeypatch):
+        monkeypatch.setattr(ml, "MAX_PAGE_BYTES", 64)
+        late_link = '<link rel="icon" href="/late.png">'
+        routes = {"https://shop.example/": httpx.Response(
+            200, text="<html>" + " " * 100 + late_link)}
+        async with _client_for(routes) as http:
+            with pytest.raises(ml.IconResolutionError) as exc:
+                await ml.resolve_from_domain(http, "shop.example")
+        assert exc.value.homepage["result"] == "HTTP 200; 0 icon links"
+
+    async def test_unsafe_icon_links_are_refused_unsent(self):
+        home = ('<link rel="apple-touch-icon" href="http://shop.example/touch.png">'
+                '<link rel="icon" href="https://router.lan/icon.png" sizes="64x64">'
+                '<link rel="icon" href="https://10.0.0.1/icon.png" sizes="32x32">')
+        seen = []
+        routes = {"https://shop.example/": httpx.Response(200, text=home)}
+        async with _client_for(routes, dns={"router.lan": ["192.168.1.1"]},
+                               seen=seen) as http:
+            with pytest.raises(ml.IconResolutionError) as exc:
+                await ml.resolve_from_domain(http, "shop.example")
+        tried = {t["url"]: t for t in exc.value.sources_tried}
+        assert tried["http://shop.example/touch.png"]["result"].startswith("refused: only https")
+        assert tried["https://router.lan/icon.png"]["result"] == (
+            "refused: router.lan does not resolve to public addresses only")
+        assert tried["https://10.0.0.1/icon.png"]["status"] is None
+        assert all(host == "shop.example" for _, host, _ in seen)
+
+    @pytest.mark.parametrize(
+        "domain", ["user@10.0.0.1", "shop.example:8443", "localhost", "", "a b.example"])
+    async def test_malformed_domains_are_refused(self, domain):
+        async with _client_for({}) as http:
+            with pytest.raises(ValueError, match="does not look like a domain"):
+                await ml.resolve_from_domain(http, domain)
+
+
+# ---------------------------------------------------------------------------
+# PublicHTTPSTransport: https to public addresses only
+# ---------------------------------------------------------------------------
+
+
+class TestPublicAddress:
+    @pytest.mark.parametrize("address", [
+        "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254",
+        "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255",
+        "::1", "::", "fe80::1", "fe80::1%en0", "fc00::1", "ff02::1",
+        "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "64:ff9b::a00:1",
+        "not-an-ip",
+    ])
+    def test_non_public(self, address):
+        assert not ml.is_public_address(address)
+
+    @pytest.mark.parametrize("address", [
+        "93.184.216.34", "1.1.1.1", "2606:4700:4700::1111", "::ffff:93.184.216.34",
+        "64:ff9b::5db8:d822",
+    ])
+    def test_public(self, address):
+        assert ml.is_public_address(address)
+
+
+class TestPublicHTTPSTransport:
+    async def _get(self, url, routes=None, **kwargs):
+        seen = []
+        async with _client_for(routes or {url: httpx.Response(200)}, seen=seen,
+                               **kwargs) as http:
+            try:
+                resp = await http.get(url)
+            except httpx.HTTPError as exc:
+                return exc, seen
+        return resp, seen
+
+    async def test_pins_the_checked_address_and_keeps_host_and_sni(self):
+        resp, seen = await self._get("https://shop.example/a.png?x=1")
+        assert resp.status_code == 200
+        assert seen == [(f"https://{PUBLIC_IP}/a.png?x=1", "shop.example", "shop.example")]
+        assert str(resp.url) == "https://shop.example/a.png?x=1"
+
+    async def test_idn_host_uses_its_ascii_form(self):
+        _, seen = await self._get("https://bücher.example/")
+        assert seen[0][1:] == ("xn--bcher-kva.example", "xn--bcher-kva.example")
+
+    async def test_public_ipv6_literal_is_bracketed_without_sni(self):
+        resp, seen = await self._get("https://[2606:4700:4700::1111]/i.png")
+        assert seen[0][0] == "https://[2606:4700:4700::1111]/i.png"
+        assert seen[0][2] is None
+
+    @pytest.mark.parametrize("url, reason", [
+        ("http://shop.example/", "only https"),
+        ("https://shop.example:8443/", "port (443)"),
+        ("https://127.0.0.1/", "127.0.0.1 does not resolve to public"),
+        ("https://[::1]/", "does not resolve to public"),
+        ("https://169.254.169.254/latest/meta-data/", "does not resolve to public"),
+        ("https://localhost/", "localhost does not resolve to public"),
+    ])
+    async def test_refuses_without_sending(self, url, reason):
+        exc, seen = await self._get(url, dns={"localhost": ["127.0.0.1", "::1"]})
+        assert isinstance(exc, ml.BlockedRequestError) and reason in str(exc)
+        assert seen == []
+
+    async def test_one_private_address_among_public_ones_is_refused(self):
+        exc, seen = await self._get(
+            "https://mixed.example/", dns={"mixed.example": [PUBLIC_IP, "10.0.0.5"]})
+        assert isinstance(exc, ml.BlockedRequestError) and seen == []
+
+    async def test_lookup_failure_looks_the_same_as_a_private_address(self):
+        exc, seen = await self._get(
+            "https://gone.example/", dns={"gone.example": OSError("nodename nor servname")})
+        assert str(exc) == "refused: gone.example does not resolve to public addresses only"
+        assert seen == []
+
+    @pytest.mark.parametrize("location", [
+        "http://shop.example/plain.png",
+        "https://127.0.0.1/admin",
+        "https://intranet.example/",
+        "https://shop.example:8080/x",
+    ])
+    async def test_redirects_are_checked_at_every_hop(self, location):
+        routes = {"https://shop.example/logo.png": httpx.Response(
+            302, headers={"location": location})}
+        exc, seen = await self._get("https://shop.example/logo.png", routes=routes,
+                                    dns={"intranet.example": ["10.0.0.7"]})
+        assert isinstance(exc, ml.BlockedRequestError)
+        assert len(seen) == 1  # only the first request reached the network
+
+    async def test_safe_redirect_is_followed(self):
+        routes = {
+            "https://shop.example/logo.png": httpx.Response(
+                301, headers={"location": "https://cdn.example/logo.png"}),
+            "https://cdn.example/logo.png": httpx.Response(200, content=PNG_64),
+        }
+        resp, seen = await self._get("https://shop.example/logo.png", routes=routes)
+        assert resp.content == PNG_64
+        assert [host for _, host, _ in seen] == ["shop.example", "cdn.example"]
+
+    async def test_redirect_chain_is_capped(self):
+        routes = {f"https://shop.example/{i}": httpx.Response(
+            302, headers={"location": f"https://shop.example/{i + 1}"}) for i in range(10)}
+        exc, seen = await self._get("https://shop.example/0", routes=routes)
+        assert isinstance(exc, httpx.TooManyRedirects)
+        assert len(seen) == ml.MAX_REDIRECTS + 1
+
+    async def test_image_url_to_private_address_is_refused(self, monkeypatch):
+        seen = []
+        _use_network(monkeypatch, {}, seen=seen)
+        client = AsyncMock()
+        client.gql_call.return_value = MERCHANT
+        with patch.object(ml, "get_monarch_client", AsyncMock(return_value=client)):
+            out = json.loads(await set_merchant_logo(
+                merchant_id="m1", image_url="https://192.168.1.1/logo.png"))
+        assert out["error"] and "does not resolve to public" in out["message"]
+        assert seen == []
+
+    def test_default_transport_does_not_keep_connections_alive(self):
+        transport = ml.PublicHTTPSTransport()
+        assert transport._inner._pool._max_keepalive_connections == 0
+
+    async def test_cloudinary_upload_goes_through_the_guard(self, monkeypatch):
+        seen = []
+        _use_network(monkeypatch, {
+            "https://api.cloudinary.com/v1_1/x/image/upload": httpx.Response(
+                200, json={"public_id": "pid-2"})}, seen=seen)
+        pid = await ml.upload_to_cloudinary(
+            {"path": "/v1_1/x/image/upload", "requestParams": {}}, PNG_64, "image/png")
+        assert pid == "pid-2"
+        assert seen[0][1:] == ("api.cloudinary.com", "api.cloudinary.com")

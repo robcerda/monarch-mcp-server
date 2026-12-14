@@ -581,7 +581,7 @@ live tool registry and the functions' signatures, so it does not drift.
 | `set_flexible_budget` | Set the all-up Flexible bucket budget (Monarch's "fixed_and_flex" system) | `amount`, `start_date`?, `apply_to_future`? |
 | `set_business_entity` | Set (or clear) the business entity on one transaction | `transaction_id`, `business_entity_id` |
 | `set_goal_contribution` | Set the budgeted monthly contribution to a goal from one funding account | `goal_id`, `account_id`, `amount` |
-| `set_merchant_logo` | Set a custom merchant logo from a URL, local file or domain (dry run default) | `merchant_id`, `image_url`?, `image_path`?, `domain`?, `circle_safe`?, `pad_color`?, `dry_run`? |
+| `set_merchant_logo` | Set a custom merchant logo from an https image URL or a site's own icon (dry run default) | `merchant_id`, `image_url`?, `domain`?, `circle_safe`?, `pad_color`?, `dry_run`? |
 | `set_transaction_tags` | Set tags on a transaction | `transaction_id`, `tag_ids` |
 | `setup_authentication` | Get setup instructions | None |
 | `split_transaction` | Split a transaction into multiple parts with different categories/merchants | `transaction_id`, `splits` |

@@ -14,18 +14,28 @@ Monarch's web app sets a custom merchant logo in three steps, mirrored here
 
 The signed parameters are sent back exactly as received, since the signature
 covers them. The Cloudinary POST needs no Monarch credentials.
+
+Every outbound request (image downloads, icon lookups, each redirect hop and
+the Cloudinary upload) goes through ``PublicHTTPSTransport``. It sends only
+https on port 443, to a host whose addresses are all public, and connects to
+the exact address it checked. So a URL, a redirect or a page's icon link
+cannot reach plain http, this machine or the local network. Images come only
+from the network: there is no local-file source, and no third-party icon
+service is consulted.
 """
 
 import asyncio
+import ipaddress
 import logging
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import tempfile
 import zlib
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -43,6 +53,9 @@ from monarch_mcp_server.helpers import (
 logger = logging.getLogger(__name__)
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+# Icon <link> tags live in <head>, so only the start of a homepage is read.
+MAX_PAGE_BYTES = 1024 * 1024
+MAX_REDIRECTS = 5
 FETCH_TIMEOUT = 20.0
 UPLOAD_TIMEOUT = 60.0
 # Some sites refuse an obviously scripted client, so present as Safari.
@@ -173,9 +186,8 @@ _EXT_FOR_MIME = {
 def sniff_image(data: bytes) -> Optional[str]:
     """Return the MIME type of a raster image from its magic bytes, else None.
 
-    This is the gate that keeps ``image_path`` from uploading arbitrary local
-    files: anything that is not a PNG, JPEG, GIF, WebP or ICO is refused before
-    it leaves the machine. SVG is deliberately excluded (it can carry script).
+    Anything that is not a PNG, JPEG, GIF, WebP or ICO is refused before it is
+    uploaded. SVG is deliberately excluded (it can carry script).
     """
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "image/png"
@@ -324,7 +336,7 @@ def gif_to_png(data: bytes) -> bytes:
     if not _sips():
         raise ValueError(
             "GIF images are converted to PNG before upload, which needs macOS "
-            "'sips'. Use image_url or image_path with a PNG or JPEG instead."
+            "'sips'. Use an image_url that serves a PNG or JPEG instead."
         )
     return _sips_to_png(data, ".gif")
 
@@ -364,7 +376,7 @@ def ico_to_png(data: bytes) -> bytes:
     if not _sips():
         raise ValueError(
             f"This favicon is a {bit_count}-bit ICO, which needs macOS 'sips' to "
-            "convert. Use image_url or image_path with a PNG or JPEG instead."
+            "convert. Use an image_url that serves a PNG or JPEG instead."
         )
     return _sips_to_png(data, ".ico")
 
@@ -412,17 +424,167 @@ def icon_candidates(html: str, base_url: str) -> List[str]:
     return ordered
 
 
+# ---------------------------------------------------------------------------
+# Outbound requests: https to public addresses only
+# ---------------------------------------------------------------------------
+
+
+class BlockedRequestError(httpx.RequestError):
+    """A request the fetch policy refuses, so it was never sent."""
+
+
+# NAT64 (RFC 6052) embeds an IPv4 address that a NAT64 gateway connects to.
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def is_public_address(address: str) -> bool:
+    """True only for a globally routable unicast address.
+
+    IPv6 forms that carry an IPv4 address (IPv4-mapped, NAT64) are judged by
+    the IPv4 address inside, so ``::ffff:127.0.0.1`` is not public.
+    """
+    try:
+        ip = ipaddress.ip_address(address.split("%")[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64:
+            ip = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
+    return ip.is_global and not ip.is_multicast
+
+
+Resolver = Callable[[str, int], Awaitable[List[str]]]
+
+
+async def _resolve(host: str, port: int) -> List[str]:
+    infos = await asyncio.get_running_loop().getaddrinfo(
+        host, port, type=socket.SOCK_STREAM
+    )
+    return [str(info[4][0]) for info in infos]
+
+
+class PublicHTTPSTransport(httpx.AsyncBaseTransport):
+    """Send a request only over https, on port 443, to a public address.
+
+    The host is resolved here, and the request is refused unless every
+    address it resolves to is public. It is then sent to the first of those
+    addresses, with the original Host header and the hostname as TLS SNI, so
+    the certificate is still verified against the hostname. Connecting to
+    the address that was checked, rather than resolving again, means a DNS
+    answer that changes between check and connect (DNS rebinding) cannot
+    redirect the connection.
+
+    A client following redirects calls this once per hop, so every redirect
+    target is checked the same way.
+
+    Keep-alive is off. Connections are pooled by origin, which here is the
+    IP address, so a kept connection could carry a request for a second
+    hostname over a TLS session verified for the first.
+    """
+
+    def __init__(
+        self,
+        inner: Optional[httpx.AsyncBaseTransport] = None,
+        resolver: Resolver = _resolve,
+    ) -> None:
+        self._inner = inner or httpx.AsyncHTTPTransport(
+            limits=httpx.Limits(max_keepalive_connections=0)
+        )
+        self._resolve = resolver
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        url = request.url
+        if url.scheme != "https":
+            raise BlockedRequestError(
+                "refused: only https URLs are fetched", request=request
+            )
+        if url.port not in (None, 443):
+            raise BlockedRequestError(
+                "refused: only the standard https port (443) is used", request=request
+            )
+        host = url.raw_host.decode("ascii")
+        try:
+            ipaddress.ip_address(host)
+            is_literal = True
+        except ValueError:
+            is_literal = False
+        if is_literal:
+            addresses = [host]
+        else:
+            try:
+                addresses = await self._resolve(host, 443)
+            except OSError:
+                addresses = []
+        # A failed lookup gets the same message as a private address, so the
+        # result cannot be used to learn which internal names exist.
+        if not addresses or not all(is_public_address(a) for a in addresses):
+            raise BlockedRequestError(
+                f"refused: {host} does not resolve to public addresses only",
+                request=request,
+            )
+        extensions = dict(request.extensions)
+        if not is_literal:
+            extensions["sni_hostname"] = host
+        pinned = httpx.Request(
+            request.method,
+            url.copy_with(host=addresses[0].split("%")[0]),
+            headers=request.headers,  # keeps Host: the original hostname
+            stream=request.stream,
+            extensions=extensions,
+        )
+        return await self._inner.handle_async_request(pinned)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def _transport() -> httpx.AsyncBaseTransport:
+    return PublicHTTPSTransport()
+
+
+def public_client(timeout: float, **kwargs: Any) -> httpx.AsyncClient:
+    """An httpx client whose every request goes through PublicHTTPSTransport.
+
+    trust_env is off so proxy settings and ~/.netrc credentials from the
+    environment play no part.
+    """
+    return httpx.AsyncClient(
+        transport=_transport(), timeout=timeout, trust_env=False, **kwargs
+    )
+
+
+async def _read_capped(resp: httpx.Response, limit: int) -> Optional[bytes]:
+    """The response body, or None once it passes ``limit`` bytes."""
+    chunks, total = [], 0
+    async for chunk in resp.aiter_bytes():
+        total += len(chunk)
+        if total > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _read_head(resp: httpx.Response, limit: int) -> bytes:
+    """Up to the first ``limit`` bytes of the body; the rest is not read."""
+    chunks, total = [], 0
+    async for chunk in resp.aiter_bytes():
+        chunks.append(chunk)
+        total += len(chunk)
+        if total >= limit:
+            break
+    return b"".join(chunks)[:limit]
+
+
 async def _fetch(http: httpx.AsyncClient, url: str) -> bytes:
     """GET a URL with a hard size cap."""
     async with http.stream("GET", url) as resp:
         resp.raise_for_status()
-        chunks, total = [], 0
-        async for chunk in resp.aiter_bytes():
-            total += len(chunk)
-            if total > MAX_IMAGE_BYTES:
-                raise ValueError(f"{url} exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MB")
-            chunks.append(chunk)
-        return b"".join(chunks)
+        data = await _read_capped(resp, MAX_IMAGE_BYTES)
+        if data is None:
+            raise ValueError(f"{url} exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MB")
+        return data
 
 
 def _require_https(url: str) -> None:
@@ -442,6 +604,8 @@ class IconResolutionError(ValueError):
 
 
 def _network_reason(exc: Exception) -> str:
+    if isinstance(exc, BlockedRequestError):
+        return str(exc)
     # Name the type: a timeout's str() is empty, which hides the cause.
     detail = str(exc)
     return f"request failed: {type(exc).__name__}" + (f" ({detail})" if detail else "")
@@ -452,6 +616,7 @@ async def _try_candidate(
 ) -> Tuple[Optional[bytes], Optional[str], Dict[str, Any]]:
     """Fetch one candidate icon. Returns (data, mime, diagnostic entry)."""
     entry: Dict[str, Any] = {"url": url, "status": None, "result": ""}
+    ctype = ""
     try:
         async with http.stream("GET", url) as resp:
             entry["status"] = resp.status_code
@@ -468,17 +633,13 @@ async def _try_candidate(
             if length.isdigit() and int(length) > MAX_IMAGE_BYTES:
                 entry["result"] = f"larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB"
                 return None, None, entry
-            chunks, total = [], 0
-            async for chunk in resp.aiter_bytes():
-                total += len(chunk)
-                if total > MAX_IMAGE_BYTES:
-                    entry["result"] = f"larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB"
-                    return None, None, entry
-                chunks.append(chunk)
+            data = await _read_capped(resp, MAX_IMAGE_BYTES)
+            if data is None:
+                entry["result"] = f"larger than {MAX_IMAGE_BYTES // (1024 * 1024)} MB"
+                return None, None, entry
     except httpx.HTTPError as exc:
         entry["result"] = _network_reason(exc)
         return None, None, entry
-    data = b"".join(chunks)
     mime = sniff_image(data)
     if not mime:
         entry["result"] = (
@@ -490,38 +651,42 @@ async def _try_candidate(
     return data, mime, entry
 
 
+_DOMAIN_RE = re.compile(r"[^\s/@:?#\\]+\.[^\s/@:?#\\]+")
+
+
 async def resolve_from_domain(
     http: httpx.AsyncClient, domain: str
 ) -> Tuple[bytes, str, str, List[Dict[str, Any]]]:
     """Find a usable icon for a domain. Returns (bytes, mime, url, tried).
 
-    Each entry in ``tried`` records the URL, its HTTP status (None when the
-    request itself failed) and the result: "used", or why it was rejected.
-    On failure an IconResolutionError carries the same list plus the
-    homepage fetch, so a caller can see e.g. a site refusing scripted clients.
+    Tries the icons the homepage declares, then the site's own
+    /apple-touch-icon.png and /favicon.ico. Each entry in ``tried`` records
+    the URL, its HTTP status (None when no response came back) and the
+    result: "used", or why it was rejected. On failure an
+    IconResolutionError carries the same list plus the homepage fetch, so a
+    caller can see e.g. a site refusing scripted clients.
     """
-    host = re.sub(r"^https?://", "", domain.strip()).split("/")[0]
-    if not host or "." not in host:
+    host = re.sub(r"^https?://", "", domain.strip(), flags=re.I).split("/")[0]
+    if not _DOMAIN_RE.fullmatch(host):
         raise ValueError(f"'{domain}' does not look like a domain")
     home = f"https://{host}/"
     homepage: Dict[str, Any] = {"url": home, "status": None, "result": ""}
     candidates: List[str] = []
     try:
-        page = await http.get(home)
-        homepage["status"] = page.status_code
-        if page.status_code < 400:
-            links = icon_candidates(page.text[:500_000], str(page.url))
-            candidates += links
-            homepage["result"] = f"HTTP {page.status_code}; {len(links)} icon links"
-        else:
-            homepage["result"] = f"HTTP {page.status_code}; no icon links read"
+        async with http.stream("GET", home) as page:
+            homepage["status"] = page.status_code
+            if page.status_code < 400:
+                head = await _read_head(page, MAX_PAGE_BYTES)
+                text = head.decode(page.charset_encoding or "utf-8", errors="replace")
+                links = icon_candidates(text, str(page.url))
+                candidates += links
+                homepage["result"] = f"HTTP {page.status_code}; {len(links)} icon links"
+            else:
+                homepage["result"] = f"HTTP {page.status_code}; no icon links read"
     except httpx.HTTPError as exc:
         homepage["result"] = _network_reason(exc)
     logger.info("set_merchant_logo: homepage %s: %s", home, homepage["result"])
-    candidates += [
-        urljoin(home, "/apple-touch-icon.png"),
-        f"https://icons.duckduckgo.com/ip3/{host}.ico",
-    ]
+    candidates += [urljoin(home, "/apple-touch-icon.png"), urljoin(home, "/favicon.ico")]
     tried: List[Dict[str, Any]] = []
     for url in dict.fromkeys(candidates):
         data, mime, entry = await _try_candidate(http, url)
@@ -533,29 +698,16 @@ async def resolve_from_domain(
     )
 
 
-async def load_source(
-    image_url: Optional[str], image_path: Optional[str], domain: Optional[str]
-) -> Dict[str, Any]:
+async def load_source(image_url: Optional[str], domain: Optional[str]) -> Dict[str, Any]:
     """Resolve exactly one source into validated image bytes."""
-    sources = [s for s in (image_url, image_path, domain) if s]
+    sources = [s for s in (image_url, domain) if s]
     if len(sources) != 1:
-        raise ValueError("Provide exactly one of image_url, image_path or domain")
+        raise ValueError("Provide exactly one of image_url or domain")
 
-    if image_path:
-        path = Path(image_path).expanduser()
-        if not path.is_file():
-            raise ValueError(f"{path} is not a file")
-        if path.stat().st_size > MAX_IMAGE_BYTES:
-            raise ValueError(f"{path} exceeds {MAX_IMAGE_BYTES // (1024 * 1024)} MB")
-        data = path.read_bytes()
-        mime = sniff_image(data)
-        if not mime:
-            raise ValueError(f"{path} is not a PNG, JPEG, GIF, WebP or ICO image")
-        return {"data": data, "mime": mime, "source": str(path), "tried": []}
-
-    async with httpx.AsyncClient(
+    async with public_client(
+        FETCH_TIMEOUT,
         follow_redirects=True,
-        timeout=FETCH_TIMEOUT,
+        max_redirects=MAX_REDIRECTS,
         headers={"User-Agent": BROWSER_UA},
     ) as http:
         if image_url:
@@ -607,7 +759,7 @@ async def upload_to_cloudinary(info: Dict[str, Any], data: bytes, mime: str) -> 
         if k != "__typename" and v is not None
     }
     filename = f"logo{_EXT_FOR_MIME.get(mime, '.png')}"
-    async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT) as http:
+    async with public_client(UPLOAD_TIMEOUT) as http:
         resp = await http.post(url, data=params, files={"file": (filename, data, mime)})
     try:
         body = resp.json()
@@ -765,7 +917,6 @@ async def find_merchants_missing_logos(
 async def set_merchant_logo(
     merchant_id: str,
     image_url: Optional[str] = None,
-    image_path: Optional[str] = None,
     domain: Optional[str] = None,
     circle_safe: bool = False,
     pad_color: str = "FFFFFF",
@@ -779,10 +930,13 @@ async def set_merchant_logo(
         (already composed for a circle, which suits Monarch's round crop).
         Instagram and similar CDN links are signed and expire, so use a
         freshly copied one.
-      - image_path: a local PNG/JPEG/GIF/WebP/ICO file on this Mac.
       - domain: e.g. "example.com". Resolves the site's apple-touch-icon, then
         its largest declared icon, then /apple-touch-icon.png, then
-        DuckDuckGo's icon service (low resolution, last resort).
+        /favicon.ico (low resolution, last resort).
+
+    Every request, including each redirect, must be https on port 443 to a
+    host that resolves only to public addresses; anything else is refused
+    without being sent.
 
     ICO images (favicons) are always converted to PNG before upload, using
     the largest size the file contains, since Monarch refuses ICO. GIFs are
@@ -800,7 +954,6 @@ async def set_merchant_logo(
         merchant_id: Monarch merchant ID (from find_merchants_missing_logos,
             get_merchant, or transaction listings).
         image_url: https URL of the image.
-        image_path: Path to a local image file (~ is expanded).
         domain: Website domain to pull an icon from.
         circle_safe: Shrink the image into the circle's inscribed square and
             pad it to a 512x512 square, so a square logo is not clipped by
@@ -829,7 +982,7 @@ async def set_merchant_logo(
                 {"success": False, "message": f"No merchant found with ID {merchant_id}"}
             )
 
-        loaded = await load_source(image_url, image_path, domain)
+        loaded = await load_source(image_url, domain)
         data, mime = loaded["data"], loaded["mime"]
         # Monarch's Cloudinary preset rejects ICO outright ("Image file format
         # ico not allowed", HTTP 400) and GIF is unconfirmed, so both always go

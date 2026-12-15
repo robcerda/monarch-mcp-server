@@ -47,6 +47,9 @@ dependencies = [
     "keyring>=24.0.0",
     "python-dotenv>=1.0.0",
     "pydantic>=2.0.0",
+    # Imported directly by the merchant logo tools, which pin each request
+    # to a checked address through the sni_hostname request extension.
+    "httpx>=0.28,<1",
 ]
 
 [project.optional-dependencies]

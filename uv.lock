@@ -883,6 +883,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "gql" },
+    { name = "httpx" },
     { name = "keyring" },
     { name = "mcp", extra = ["cli"] },
     { name = "monarchmoneycommunity" },
@@ -904,6 +905,7 @@ dev = [
 requires-dist = [
     { name = "black", marker = "extra == 'dev'", specifier = ">=23.0.0" },
     { name = "gql", specifier = ">=3.4" },
+    { name = "httpx", specifier = ">=0.28,<1" },
     { name = "isort", marker = "extra == 'dev'", specifier = ">=5.12.0" },
     { name = "keyring", specifier = ">=24.0.0" },
     { name = "mcp", extras = ["cli"], specifier = ">=1.30.0,<3" },

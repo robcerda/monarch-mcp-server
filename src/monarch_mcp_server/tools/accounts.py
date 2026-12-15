@@ -12,6 +12,7 @@ from pydantic import RootModel, ValidationError
 from monarch_mcp_server.app import mcp
 from monarch_mcp_server.client import get_monarch_client
 from monarch_mcp_server.helpers import (
+    format_exception,
     json_error,
     json_rejected,
     json_success,
@@ -20,6 +21,9 @@ from monarch_mcp_server.helpers import (
 from monarch_mcp_server.spikes import detect_settlement_spikes
 
 logger = logging.getLogger(__name__)
+
+# Parallel history requests; enough to be quick without hammering the API.
+_HISTORY_CONCURRENCY = 5
 
 
 class BalanceCorrections(RootModel[Dict[date, Decimal]]):
@@ -353,6 +357,9 @@ async def find_settlement_spikes(
     landed on D. Their proposed balances are in `corrections`, keyed by
     account id, ready to pass (as JSON) to upload_account_balance_history.
 
+    An account whose history cannot be read is left out of the scan and
+    listed in `skipped_accounts`; spikes involving it may be missed.
+
     Args:
         start_date: Earliest spike date to report, YYYY-MM-DD (default: 90 days ago)
         end_date: Latest spike date to report, YYYY-MM-DD (default: today)
@@ -367,9 +374,34 @@ async def find_settlement_spikes(
             a for a in (await client.get_accounts()).get("accounts", [])
             if a.get("includeInNetWorth", True)
         ]
+        sem = asyncio.Semaphore(_HISTORY_CONCURRENCY)
+
+        async def fetch(account: dict) -> list:
+            async with sem:
+                return await client.get_account_history(account_id=int(account["id"]))
+
         raw = await asyncio.gather(
-            *(client.get_account_history(account_id=int(a["id"])) for a in accounts)
+            *(fetch(a) for a in accounts), return_exceptions=True
         )
+        names = {str(a["id"]): a.get("displayName") or a.get("name") or str(a["id"]) for a in accounts}
+
+        # One account failing must not sink the scan, but its balance is then
+        # missing from net worth, so say which accounts were left out.
+        failed = [(a, r) for a, r in zip(accounts, raw) if isinstance(r, BaseException)]
+        for _, exc in failed:
+            if not isinstance(exc, Exception):  # cancellation and the like
+                raise exc
+        if accounts and len(failed) == len(accounts):
+            raise failed[0][1]
+        skipped = [
+            {
+                "account_id": str(a["id"]),
+                "account_name": names[str(a["id"])],
+                "error": format_exception(exc),
+            }
+            for a, exc in failed
+        ]
+
         histories = {
             str(a["id"]): {
                 s["date"]: s["signedBalance"]
@@ -377,8 +409,8 @@ async def find_settlement_spikes(
                 if s.get("date") and s.get("signedBalance") is not None
             }
             for a, snaps in zip(accounts, raw)
+            if not isinstance(snaps, BaseException)
         }
-        names = {str(a["id"]): a.get("displayName") or a.get("name") or str(a["id"]) for a in accounts}
         market = {
             str(a["id"]) for a in accounts
             if (a.get("type") or {}).get("name") == "brokerage"
@@ -390,7 +422,10 @@ async def find_settlement_spikes(
             min_amount=min_amount, tolerance=tolerance, max_lag_days=max_lag_days,
             market_accounts=market,
         )
-        return json_success({"window": {"start": start, "end": end_date}, **result})
+        payload = {"window": {"start": start, "end": end_date}, **result}
+        if skipped:
+            payload["skipped_accounts"] = skipped
+        return json_success(payload)
     except Exception as e:
         return json_error("find_settlement_spikes", e)
 

@@ -1,8 +1,10 @@
 """Tests for settlement-spike detection (pure logic, no client)."""
 
+import asyncio
 import json
 
 from monarch_mcp_server.spikes import detect_settlement_spikes
+from monarch_mcp_server.tools import accounts as accounts_module
 from monarch_mcp_server.tools.accounts import find_settlement_spikes
 
 
@@ -136,3 +138,61 @@ class TestFindSettlementSpikesTool:
         assert result["spikes"][0]["lagging_legs"][0]["account_name"] == "Cash"
         called = {c.kwargs["account_id"] for c in mock_monarch_client.get_account_history.call_args_list}
         assert called == {1, 2}
+
+    async def test_history_fetches_are_capped(self, mock_monarch_client):
+        mock_monarch_client.get_accounts.return_value = {
+            "accounts": [{"id": str(i), "displayName": f"A{i}"} for i in range(1, 21)]
+        }
+        running = peak = 0
+
+        async def history(account_id):
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            await asyncio.sleep(0)
+            running -= 1
+            return []
+
+        mock_monarch_client.get_account_history.side_effect = history
+        result = json.loads(await find_settlement_spikes(start_date="2026-10-01"))
+
+        assert "error" not in result
+        assert mock_monarch_client.get_account_history.call_count == 20
+        assert 1 < peak <= accounts_module._HISTORY_CONCURRENCY
+
+    async def test_one_failing_account_is_skipped_and_reported(self, mock_monarch_client):
+        mock_monarch_client.get_accounts.return_value = {
+            "accounts": [
+                {"id": "1", "displayName": "Brokerage"},
+                {"id": "2", "displayName": "Cash"},
+                {"id": "3", "displayName": "Flaky"},
+            ]
+        }
+        data = {
+            1: _series(6, [0, 0, 30_000, 30_000]),
+            2: _series(6, [200_000, 200_000, 200_000, 170_000]),
+        }
+
+        async def history(account_id):
+            if account_id == 3:
+                raise RuntimeError("boom")
+            return [{"date": d, "signedBalance": b} for d, b in data[account_id].items()]
+
+        mock_monarch_client.get_account_history.side_effect = history
+        result = json.loads(
+            await find_settlement_spikes(start_date="2026-10-01", end_date="2026-10-31")
+        )
+
+        assert result["corrections"] == {"2": {"2026-10-08": 170_000}}
+        assert result["skipped_accounts"] == [
+            {"account_id": "3", "account_name": "Flaky", "error": "boom"}
+        ]
+
+    async def test_every_account_failing_is_an_error(self, mock_monarch_client):
+        mock_monarch_client.get_accounts.return_value = {
+            "accounts": [{"id": "1", "displayName": "A"}, {"id": "2", "displayName": "B"}]
+        }
+        mock_monarch_client.get_account_history.side_effect = RuntimeError("boom")
+        result = await find_settlement_spikes(start_date="2026-10-01")
+        assert "skipped_accounts" not in result
+        assert "boom" in result

@@ -28,6 +28,7 @@ from monarch_mcp_server.tools.accounts import (  # noqa: F401
     refresh_accounts,
     get_account_holdings,
     get_account_balance_history,
+    find_settlement_spikes,
     upload_account_balance_history,
     update_account,
 )
